@@ -6,7 +6,12 @@ the run summary.
 
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+busy hour.  Rejected lines are counted here, in acceptance order, and never
+reach the index, the counters or the summary.
+
+``plan`` validates the request before doing anything else.  A rejected request
+returns ``{"ok": False, "reason": ...}`` and leaves the summary, the meter, the
+cache and the serialised index exactly as they were.
 """
 
 from __future__ import annotations
@@ -26,13 +31,15 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
+    total = 0
     for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
+        total += 1
+        record, reason = ingest_mod.parse_line(line, meter=meter)
+        if reason is not None:
+            reasons[reason] = reasons.get(reason, 0) + 1
+            continue
+        record["id"] = len(records)
+        records.append(record)
     index_obj = index_mod.build(records, meter=meter)
     return {
         "capacity": capacity,
@@ -41,8 +48,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": total - len(records),
             "reject_reasons": reasons,
             "plans": 0,
             "candidates": 0,
@@ -51,7 +58,10 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def plan(state, spec):
-    """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    """Answer one request; ``{"ok": bool, ...}``."""
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["plans"] += 1
     state["stats"]["candidates"] += len(hits)

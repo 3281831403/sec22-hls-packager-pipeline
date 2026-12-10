@@ -1,45 +1,51 @@
 """Bounded store for assembled plan results.
 
-The key of an entry is the rendition and the limit: the two things that
-decide how long a result list may be.  When the store is full one resident is
-dropped so a burst of distinct requests cannot grow it without bound; picking the
-victim at random keeps admission unbiased when the popularity of requests shifts.
+The key of an entry is the rendition, the score floor and the limit: the three
+things that decide which hits a request may return.  When the store is full the
+least recently used resident is dropped, so a burst of distinct requests cannot
+grow it without bound and the choice of victim never depends on chance: the
+same sequence of calls always leaves the same residents behind.
 
-Values are handed back exactly as they were stored.
+Values are handed back as fresh copies, so a caller that reorders or trims a
+result cannot corrupt what a later request sees.  Nothing is retained when the
+capacity is zero.
 """
 
 from __future__ import annotations
 
-import random
+from collections import OrderedDict
 
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
-        self._data = {}
+        capacity = int(capacity)
+        self.capacity = capacity if capacity > 0 else 0
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("level"), spec.get("limit"))
+        return (spec.get("level"), spec.get("min_score"), spec.get("limit"))
 
     def get(self, spec):
         key = self.key_of(spec)
-        if key in self._data:
-            self.hits += 1
-            return self._data[key]
-        self.misses += 1
-        return None
+        value = self._data.get(key)
+        if value is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        self._data.move_to_end(key)
+        return [dict(hit) for hit in value]
 
     def put(self, spec, value):
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
-        self._data[key] = value
+        self._data[key] = tuple(dict(hit) for hit in value)
+        self._data.move_to_end(key)
+        while len(self._data) > self.capacity:
+            self._data.popitem(last=False)
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
